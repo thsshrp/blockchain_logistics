@@ -26,7 +26,7 @@ class BlockSchema(BaseModel):
 
 class CreateBlockRequest(BaseModel):
     transactions: List[TransactionInput] = Field(..., min_length=1)
-    broadcast: bool = Field(default=True, description="Сразу разослать блок всем известным пирам")
+    broadcast: bool = Field(default=True, description="В legacy-режиме рассылает блок пирам")
 
 
 class PeerRegisterRequest(BaseModel):
@@ -45,17 +45,34 @@ class BroadcastRequest(BaseModel):
 
 
 class SyncRequest(BaseModel):
-    peer_url: Optional[str] = Field(
-        default=None,
-        description="Конкретный пир для синхронизации. Если не указан — синхронизация со всей сетью.",
-    )
+    peer_url: Optional[str] = Field(default=None)
+
+
+class ConsensusProposeRequest(BaseModel):
+    proposal_id: str
+    proposer_id: str
+    proposer_url: str
+    block: BlockSchema
+
+
+class ConsensusCommitRequest(BaseModel):
+    proposal_id: str
+    proposer_id: str
+    proposer_url: str
+    block: BlockSchema
+    approvals: List[str] = Field(default_factory=list)
 
 
 class NodeInfoResponse(BaseModel):
     node_id: str
     address: str
+    role: str
+    leader_url: Optional[str] = None
+    consensus_enabled: bool
+    quorum_size: int
     storage_path: str
     peers_path: str
+    consensus_path: str
     chain_length: int
     last_block_index: int
     last_block_hash: str
@@ -66,6 +83,7 @@ class NodeInfoResponse(BaseModel):
     sync_interval: float
     last_sync_at: Optional[str] = None
     last_sync_status: str = "idle"
+    pending_proposals_count: int = 0
     error_count: int = 0
 
 
@@ -79,7 +97,7 @@ class PeerDeliveryResult(BaseModel):
 
 class NodeEventSchema(BaseModel):
     timestamp: str
-    level: str  # "info" | "warning" | "error"
+    level: str
     event_type: str
     message: str
     error_code: Optional[str] = None

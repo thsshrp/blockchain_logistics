@@ -12,6 +12,7 @@
       --surface: #141726;
       --surface-2: #1d2136;
       --purple: #7c3aed;
+      --purple-soft: rgba(124, 58, 237, 0.2);
       --emerald: #10b981;
       --emerald-soft: rgba(16, 185, 129, 0.15);
       --warn: #f59e0b;
@@ -35,13 +36,15 @@
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
       background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 20px;
     }
-    h1 { margin: 0; font-size: 22px; }
+    h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 10px; }
     h2 { margin: 0 0 12px; font-size: 16px; color: #c4b5fd; display: flex; justify-content: space-between; align-items: center; }
     .mono { font-family: 'JetBrains Mono', monospace; font-size: 12px; }
     .badge {
       display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
       border-radius: 999px; font-size: 12px; font-weight: 600;
     }
+    .badge-leader { background: var(--purple-soft); color: #ddd6fe; border: 1px solid var(--purple); }
+    .badge-follower { background: rgba(59,130,246,0.16); color: #93c5fd; border: 1px solid rgba(59,130,246,0.45); }
     .badge-ok { background: var(--emerald-soft); color: var(--emerald); border: 1px solid rgba(16,185,129,0.4); }
     .badge-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid rgba(245,158,11,0.4); }
     .badge-err { background: var(--danger-soft); color: var(--danger); border: 1px solid rgba(239,68,68,0.4); }
@@ -50,12 +53,16 @@
       background: var(--danger-soft); border: 1px solid var(--danger); color: #fecaca;
       font-size: 14px; justify-content: space-between; align-items: center; gap: 12px;
     }
+    .info-banner {
+      padding: 10px 14px; border-radius: 10px; background: var(--purple-soft);
+      border: 1px solid rgba(124,58,237,0.45); color: #e9d5ff; font-size: 13px; margin-bottom: 10px;
+    }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; }
     .card {
       background: var(--surface); border: 1px solid var(--border);
       border-radius: 14px; padding: 16px 18px;
     }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
     .stat-box { background: var(--surface-2); border-radius: 10px; padding: 12px; border: 1px solid var(--border); }
     .stat-label { font-size: 12px; color: var(--muted); }
     .stat-val { font-size: 17px; font-weight: 600; margin-top: 4px; word-break: break-all; }
@@ -99,12 +106,15 @@
   <div class="container">
     <header>
       <div>
-        <h1 id="node-title">Загрузка ноды...</h1>
-        <div class="mono" style="color: var(--muted);" id="node-meta"></div>
+        <h1>
+          <span id="node-title">Загрузка ноды...</span>
+          <span id="role-badge" class="badge badge-leader">...</span>
+        </h1>
+        <div class="mono" style="color: var(--muted); margin-top:4px;" id="node-meta"></div>
       </div>
       <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
         <span id="valid-badge" class="badge badge-ok">...</span>
-        <span id="sync-badge" class="badge badge-ok">Синхронизировано</span>
+        <span id="sync-badge" class="badge badge-ok">Актуально</span>
         <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:12px;">
           <input id="auto-refresh" type="checkbox" style="width:auto;" checked /> Автообновление (3с)
         </label>
@@ -119,27 +129,28 @@
     </div>
 
     <div class="stats">
-      <div class="stat-box"><div class="stat-label">Высота цепочки</div><div class="stat-val" id="stat-len">-</div></div>
-      <div class="stat-box"><div class="stat-label">Известные пиры</div><div class="stat-val" id="stat-peers">-</div></div>
-      <div class="stat-box"><div class="stat-label">Автосинк (сек)</div><div class="stat-val" id="stat-interval">-</div></div>
-      <div class="stat-box"><div class="stat-label">Статус синка</div><div class="stat-val mono" id="stat-sync">-</div></div>
+      <div class="stat-box"><div class="stat-label">Подтверждено блоков</div><div class="stat-val" id="stat-len">-</div></div>
+      <div class="stat-box"><div class="stat-label">Кворум согласования</div><div class="stat-val" id="stat-quorum">-</div></div>
+      <div class="stat-box"><div class="stat-label">Ожидают commit (prepared)</div><div class="stat-val" id="stat-pending">-</div></div>
+      <div class="stat-box"><div class="stat-label">Лидер сети</div><div class="stat-val mono" id="stat-leader">-</div></div>
       <div class="stat-box"><div class="stat-label">Последний хеш</div><div class="stat-val mono" id="stat-last">-</div></div>
     </div>
 
     <div class="card">
       <h2>
-        <span>Состояние узлов сети (текущая нода и пиры)</span>
-        <button class="btn-ghost" onclick="refreshAll()">Обновить статус</button>
+        <span>Узлы сети (роли, доступность и синхронизация)</span>
+        <button class="btn-ghost" onclick="refreshAll()">Обновить</button>
       </h2>
       <div style="overflow-x:auto;">
         <table>
           <thead>
             <tr>
               <th>Узел</th>
+              <th>Роль</th>
               <th>Адрес</th>
               <th>Доступность</th>
               <th>Высота</th>
-              <th>Статус синхронизации</th>
+              <th>Статус</th>
               <th>Действия</th>
             </tr>
           </thead>
@@ -157,7 +168,8 @@
 
     <div class="grid-2">
       <div class="card">
-        <h2>Добавить запись и создать блок</h2>
+        <h2>Добавить запись (через согласование)</h2>
+        <div id="submit-hint" class="info-banner">Загрузка режима согласования...</div>
         <div class="row">
           <div>
             <label>Тип события</label>
@@ -183,16 +195,12 @@
         </div>
         <label>Хеш документа (опционально)</label>
         <input id="tx-doc" placeholder="sha256..." />
-        <div style="margin: 10px 0; display:flex; align-items:center; gap:8px;">
-          <input id="tx-broadcast" type="checkbox" style="width:auto;" checked />
-          <span style="font-size:13px;">Автоматически отправить блок всем пирам (Push)</span>
-        </div>
-        <button class="btn-emerald" style="width:100%;" onclick="createBlock()">Создать блок</button>
+        <button class="btn-emerald" style="width:100%; margin-top: 12px;" onclick="createBlock()">Отправить на согласование</button>
       </div>
 
       <div class="card">
         <h2>
-          <span>Журнал событий, ошибок и подмен (бэкенд)</span>
+          <span>Журнал событий, согласования и ошибок</span>
           <button class="btn-ghost" onclick="clearEvents()">Очистить</button>
         </h2>
         <div id="events-list" class="events-list mono"></div>
@@ -200,7 +208,12 @@
     </div>
 
     <div class="card">
-      <h2>Цепочка блоков</h2>
+      <h2>Состояние согласования (consensus.json: prepared и история раундов)</h2>
+      <div id="consensus-box" class="events-list mono"></div>
+    </div>
+
+    <div class="card">
+      <h2>Подтверждённая цепочка блоков</h2>
       <div id="chain-list" class="chain-list"></div>
     </div>
   </div>
@@ -209,9 +222,8 @@
     const shortHash = (h) => h ? `${h.slice(0, 12)}...${h.slice(-8)}` : '-';
 
     function showBanner(msg) {
-      const b = document.getElementById('error-banner');
       document.getElementById('error-banner-text').textContent = msg;
-      b.style.display = 'flex';
+      document.getElementById('error-banner').style.display = 'flex';
     }
     function dismissBanner() {
       document.getElementById('error-banner').style.display = 'none';
@@ -224,8 +236,10 @@
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        const detail = data.detail ? (data.detail.message || JSON.stringify(data.detail)) : `HTTP ${resp.status}`;
-        showBanner(`Ошибка бэкенда: ${detail}`);
+        const detail = data.detail
+          ? `[${data.detail.error_code || resp.status}] ${data.detail.message || JSON.stringify(data.detail)}`
+          : `HTTP ${resp.status}`;
+        showBanner(detail);
         throw new Error(detail);
       }
       return data;
@@ -233,22 +247,38 @@
 
     async function refreshAll() {
       try {
-        const [info, peersStatus, blocks, events] = await Promise.all([
+        const [info, peersStatus, blocks, events, consensus] = await Promise.all([
           api('/api/v1/node/info'),
           api('/api/v1/peers/status'),
           api('/api/v1/blocks'),
           api('/api/v1/node/events?limit=30'),
+          api('/api/v1/consensus/state'),
         ]);
 
-        document.title = `Node: ${info.node_id} (${info.chain_length})`;
+        document.title = `${info.node_id} [${info.role.toUpperCase()}] (${info.chain_length})`;
         document.getElementById('node-title').textContent = `Нода: ${info.node_id}`;
+        const rBadge = document.getElementById('role-badge');
+        rBadge.className = info.role === 'leader' ? 'badge badge-leader' : 'badge badge-follower';
+        rBadge.textContent = info.role === 'leader' ? 'LEADER' : 'FOLLOWER';
+
         document.getElementById('node-meta').textContent =
-          `${info.address} | Блокчейн: ${info.storage_path} | Пиры: ${info.peers_path}`;
+          `${info.address} | Цепь: ${info.storage_path} | Согласование: ${info.consensus_path}`;
         document.getElementById('stat-len').textContent = info.chain_length;
-        document.getElementById('stat-peers').textContent = info.peers.length;
-        document.getElementById('stat-interval').textContent = info.sync_interval > 0 ? `${info.sync_interval}s` : 'выкл';
-        document.getElementById('stat-sync').textContent = info.last_sync_status;
+        document.getElementById('stat-quorum').textContent = info.consensus_enabled
+          ? `${info.quorum_size} из ${1 + info.peers.length}`
+          : 'выкл (legacy)';
+        document.getElementById('stat-pending').textContent = info.pending_proposals_count;
+        document.getElementById('stat-leader').textContent = info.leader_url || '-';
         document.getElementById('stat-last').textContent = shortHash(info.last_block_hash);
+
+        const hint = document.getElementById('submit-hint');
+        if (!info.consensus_enabled) {
+          hint.textContent = 'Режим согласования отключён: блок создаётся локально и рассылается пирам.';
+        } else if (info.role === 'leader') {
+          hint.textContent = `Эта нода — ЛИДЕР. Новый блок будет отправлен участникам и зафиксирован только при кворуме ≥ ${info.quorum_size}.`;
+        } else {
+          hint.textContent = `Эта нода — УЧАСТНИК. Запись будет переслана лидеру (${info.leader_url}) для запуска согласования.`;
+        }
 
         const vBadge = document.getElementById('valid-badge');
         vBadge.className = info.is_valid ? 'badge badge-ok' : 'badge badge-err';
@@ -265,24 +295,31 @@
 
         renderNodesTable(info, peersStatus.peers);
         renderEvents(events);
+        renderConsensus(consensus);
         renderBlocks(blocks);
       } catch (err) {
         console.error(err);
       }
     }
 
+    function roleTag(role) {
+      return role === 'leader'
+        ? '<span class="badge badge-leader">LEADER</span>'
+        : '<span class="badge badge-follower">FOLLOWER</span>';
+    }
+
     function renderNodesTable(localInfo, peers) {
       const tbody = document.getElementById('nodes-table-body');
       tbody.innerHTML = '';
 
-      // Строка текущей ноды
       const selfTr = document.createElement('tr');
       selfTr.innerHTML = `
         <td><strong>${localInfo.node_id} (текущая)</strong></td>
+        <td>${roleTag(localInfo.role)}</td>
         <td class="mono">${localInfo.address}</td>
         <td><span class="badge badge-ok">Online</span></td>
         <td><strong>${localInfo.chain_length}</strong></td>
-        <td><span class="badge ${localInfo.is_valid ? 'badge-ok' : 'badge-err'}">${localInfo.is_valid ? 'Локальная цепь OK' : 'Ошибка'}</span></td>
+        <td><span class="badge ${localInfo.is_valid ? 'badge-ok' : 'badge-err'}">${localInfo.is_valid ? 'OK' : 'Ошибка'}</span></td>
         <td class="mono" style="color:var(--muted);">genesis: ${shortHash(localInfo.genesis_hash)}</td>
       `;
       tbody.appendChild(selfTr);
@@ -303,6 +340,7 @@
 
         tr.innerHTML = `
           <td>${p.node_id || '-'}</td>
+          <td>${roleTag(p.role || 'follower')}</td>
           <td class="mono">${p.peer_url}</td>
           <td>${onlineBadge}</td>
           <td>${p.reachable ? p.chain_length : '-'}</td>
@@ -316,6 +354,25 @@
         tr.querySelector('[data-del]').onclick = () => removePeer(p.peer_url);
         tbody.appendChild(tr);
       });
+    }
+
+    function renderConsensus(state) {
+      const box = document.getElementById('consensus-box');
+      const items = [];
+      if (state.active_proposal) {
+        const a = state.active_proposal;
+        items.push(`<div class="event-item warning">ACTIVE [${a.phase}] ${a.proposal_id} | Блок #${a.index} | голосов: ${(a.approvals || []).length}/${state.quorum_size}</div>`);
+      }
+      const preparedEntries = Object.entries(state.prepared_blocks || {});
+      preparedEntries.forEach(([idx, rec]) => {
+        items.push(`<div class="event-item warning">PREPARED (ожидает commit): Блок #${idx} | hash=${shortHash(rec.block_hash)} | от ${rec.proposer_url}</div>`);
+      });
+      (state.history || []).slice(0, 8).forEach((h) => {
+        const cls = h.phase === 'aborted' ? 'error' : '';
+        const votes = (h.approvals || []).length;
+        items.push(`<div class="event-item ${cls}">[${(h.phase || '').toUpperCase()}] ${h.proposal_id} | Блок #${h.index} | подтверждений: ${votes} | hash=${shortHash(h.block_hash)}</div>`);
+      });
+      box.innerHTML = items.length ? items.join('') : '<div style="color:var(--muted);">Раундов согласования пока не было.</div>';
     }
 
     function renderEvents(events) {
@@ -364,6 +421,7 @@
     }
 
     async function createBlock() {
+      dismissBanner();
       const fromVal = document.getElementById('tx-from').value;
       const toVal = document.getElementById('tx-to').value;
       const docVal = document.getElementById('tx-doc').value.trim();
@@ -375,10 +433,13 @@
           to_user_id: toVal === '' ? null : Number(toVal),
           document_hash: docVal || null,
         }],
-        broadcast: document.getElementById('tx-broadcast').checked,
+        broadcast: true,
       };
-      await api('/api/v1/blocks', { method: 'POST', body: JSON.stringify(body) });
-      await refreshAll();
+      try {
+        await api('/api/v1/blocks', { method: 'POST', body: JSON.stringify(body) });
+      } finally {
+        await refreshAll();
+      }
     }
 
     async function registerPeer() {

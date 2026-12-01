@@ -18,11 +18,18 @@ def _utc_now() -> str:
 
 
 class NodeServiceError(Exception):
-    def __init__(self, status_code: int, error_code: str, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        error_code: str,
+        message: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
         self.message = message
+        self.details = details
 
 
 class NodeService:
@@ -33,9 +40,10 @@ class NodeService:
     ) -> None:
         self.settings = settings
         self._lock = threading.RLock()
+        self._proposal_lock = asyncio.Lock()
         self._http_transport = http_transport
         self._sync_task: Optional[asyncio.Task] = None
-        self._events: Deque[dict] = deque(maxlen=100)
+        self._events: Deque[dict] = deque(maxlen=120)
         self.last_sync_at: Optional[str] = None
         self.last_sync_status: str = "idle"
 
@@ -45,14 +53,27 @@ class NodeService:
 
         self.peers: List[str] = self._load_peers()
         self._save_peers()
+
+        self.consensus_state: dict = self._load_consensus_state()
+        if self.settings.consensus_enabled:
+            self._recover_consensus_state()
+            self._save_consensus_state()
+
         self.record_event(
             "info",
             "NODE_STARTED",
-            f"Нода {self.settings.node_id} запущена (высота: {len(self.blockchain)}, пиров: {len(self.peers)}).",
+            (
+                f"Нода {self.settings.node_id} запущена "
+                f"(роль: {self.settings.role}, согласование: {'вкл' if self.settings.consensus_enabled else 'выкл'}, "
+                f"кворум: {self.settings.quorum_size}, высота: {len(self.blockchain)})."
+            ),
         )
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=5.0, transport=self._http_transport)
+    def _client(self, timeout: Optional[float] = None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=timeout if timeout is not None else self.settings.consensus_timeout,
+            transport=self._http_transport,
+        )
 
     # --- Журнал событий и ошибок ---
 
@@ -106,7 +127,10 @@ class NodeService:
                 )
 
         merged: List[str] = []
-        for url in [*loaded, *self.settings.initial_peers]:
+        candidates = [*loaded, *self.settings.initial_peers]
+        if self.settings.leader_url:
+            candidates.append(self.settings.leader_url)
+        for url in candidates:
             norm = normalize_url(str(url))
             if norm and norm != self.settings.address and norm not in merged:
                 merged.append(norm)
@@ -122,6 +146,140 @@ class NodeService:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump({"node_id": self.settings.node_id, "peers": self.peers}, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, self.settings.peers_path)
+
+    # --- Персистентное хранилище состояния согласования ---
+
+    def _default_consensus_state(self) -> dict:
+        return {
+            "node_id": self.settings.node_id,
+            "role": self.settings.role,
+            "leader_url": self.settings.leader_url,
+            "voted_blocks": {},
+            "active_proposal": None,
+            "history": [],
+        }
+
+    def _load_consensus_state(self) -> dict:
+        state = self._default_consensus_state()
+        path = self.settings.consensus_path
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    state["voted_blocks"] = loaded.get("voted_blocks", {})
+                    state["active_proposal"] = loaded.get("active_proposal")
+                    state["history"] = loaded.get("history", [])[-30:]
+            except (json.JSONDecodeError, OSError) as exc:
+                self.record_event(
+                    "warning",
+                    "CONSENSUS_LOAD_ERROR",
+                    f"Не удалось прочитать файл состояния согласования {path}: {exc}",
+                )
+        return state
+
+    def _save_consensus_state(self) -> None:
+        path = self.settings.consensus_path
+        if not path:
+            return
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self.consensus_state["node_id"] = self.settings.node_id
+        self.consensus_state["role"] = self.settings.role
+        self.consensus_state["leader_url"] = self.settings.leader_url
+        self.consensus_state["history"] = self.consensus_state.get("history", [])[-30:]
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(self.consensus_state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+
+    def _recover_consensus_state(self) -> None:
+        """Восстанавливает незавершённые операции согласования после перезапуска ноды."""
+        with self._lock:
+            voted = self.consensus_state.setdefault("voted_blocks", {})
+
+            # Синхронизируем статусы уже зафиксированных блоков с локальной цепочкой
+            for idx_str, record in list(voted.items()):
+                idx = int(idx_str)
+                if idx < len(self.blockchain) and self.blockchain.get_block(idx).hash == record.get("block_hash"):
+                    record["status"] = "committed"
+
+            active = self.consensus_state.get("active_proposal")
+            if self.settings.role == "leader" and active:
+                phase = active.get("phase")
+                approvals = active.get("approvals", [])
+                block_data = active.get("block")
+
+                if phase == "committing" and len(approvals) >= self.settings.quorum_size and block_data:
+                    block = Block.from_dict(block_data)
+                    already_in_chain = (
+                        block.index < len(self.blockchain)
+                        and self.blockchain.get_block(block.index).hash == block.hash
+                    )
+                    if not already_in_chain:
+                        ok, msg, _ = self.blockchain.receive_block(block)
+                        if ok:
+                            self.record_event(
+                                "warning",
+                                "CONSENSUS_RECOVERED_COMMIT",
+                                f"После перезапуска завершён commit Блока #{block.index} (кворум был достигнут до сбоя).",
+                            )
+                        else:
+                            self.record_event(
+                                "error",
+                                "CONSENSUS_RECOVERY_ERROR",
+                                f"Не удалось завершить commit Блока #{block.index} после перезапуска: {msg}",
+                            )
+                    voted[str(block.index)] = {
+                        "block_hash": block.hash,
+                        "proposal_id": active.get("proposal_id"),
+                        "proposer_url": self.settings.address,
+                        "status": "committed",
+                        "block": block.to_dict(),
+                        "updated_at": _utc_now(),
+                    }
+                    active["phase"] = "committed"
+                    active["updated_at"] = _utc_now()
+                    self.consensus_state.setdefault("history", []).append(active)
+                    self.consensus_state["active_proposal"] = None
+                else:
+                    # Лидер перезапустился до достижения кворума — отменяем незавершённый раунд
+                    active["phase"] = "aborted"
+                    active["abort_reason"] = "Лидер был перезапущен до достижения кворума."
+                    active["updated_at"] = _utc_now()
+                    self.consensus_state.setdefault("history", []).append(active)
+                    self.consensus_state["active_proposal"] = None
+                    self.record_event(
+                        "warning",
+                        "CONSENSUS_RECOVERED_ABORT",
+                        f"Незавершённое предложение {active.get('proposal_id')} отменено после перезапуска лидера.",
+                    )
+
+            pending_prepared = [k for k, v in voted.items() if v.get("status") == "prepared"]
+            if pending_prepared:
+                self.record_event(
+                    "info",
+                    "CONSENSUS_PREPARED_RESTORED",
+                    f"Восстановлены сохранённые незавершённые голоса (prepared) для позиций: {', '.join(pending_prepared)}.",
+                )
+
+    def get_consensus_state(self) -> dict:
+        with self._lock:
+            voted = self.consensus_state.get("voted_blocks", {})
+            prepared = {k: v for k, v in voted.items() if v.get("status") == "prepared"}
+            return {
+                "node_id": self.settings.node_id,
+                "role": self.settings.role,
+                "leader_url": self.settings.leader_url,
+                "consensus_enabled": self.settings.consensus_enabled,
+                "quorum_size": self.settings.quorum_size,
+                "consensus_path": self.settings.consensus_path,
+                "active_proposal": self.consensus_state.get("active_proposal"),
+                "prepared_blocks": prepared,
+                "voted_blocks": voted,
+                "history": list(reversed(self.consensus_state.get("history", []))),
+            }
 
     # --- Фоновая синхронизация (lifespan) ---
 
@@ -161,11 +319,20 @@ class NodeService:
             last = self.blockchain.get_last_block()
             genesis = self.blockchain.get_block(0)
             error_count = sum(1 for e in self._events if e["level"] == "error")
+            voted = self.consensus_state.get("voted_blocks", {})
+            pending_count = sum(1 for v in voted.values() if v.get("status") == "prepared")
+            if self.consensus_state.get("active_proposal"):
+                pending_count += 1
             return {
                 "node_id": self.settings.node_id,
                 "address": self.settings.address,
+                "role": self.settings.role,
+                "leader_url": self.settings.leader_url,
+                "consensus_enabled": self.settings.consensus_enabled,
+                "quorum_size": self.settings.quorum_size,
                 "storage_path": self.settings.storage_path,
                 "peers_path": self.settings.peers_path or "",
+                "consensus_path": self.settings.consensus_path or "",
                 "chain_length": len(self.blockchain),
                 "last_block_index": last.index if last else -1,
                 "last_block_hash": last.hash if last else "",
@@ -176,6 +343,7 @@ class NodeService:
                 "sync_interval": self.settings.sync_interval,
                 "last_sync_at": self.last_sync_at,
                 "last_sync_status": self.last_sync_status,
+                "pending_proposals_count": pending_count,
                 "error_count": error_count,
             }
 
@@ -203,26 +371,29 @@ class NodeService:
                 self.record_event("error", "CHAIN_VALIDATION_FAILED", msg, error_code="INVALID_CHAIN")
             return ok, msg, len(self.blockchain)
 
-    # --- Создание и приём блоков ---
+    # --- Создание блоков: точка входа (согласование или legacy) ---
+
+    def _build_transactions(self, tx_inputs: List[dict]) -> List[Transaction]:
+        transactions: List[Transaction] = []
+        try:
+            for item in tx_inputs:
+                transactions.append(
+                    Transaction(
+                        event_type=item["event_type"],
+                        shipment_number=item["shipment_number"],
+                        from_user_id=item.get("from_user_id"),
+                        to_user_id=item.get("to_user_id"),
+                        document_hash=item.get("document_hash"),
+                    )
+                )
+        except (KeyError, TypeError, ValueError) as exc:
+            self.record_event("error", "BLOCK_CREATE_ERROR", str(exc), error_code="INVALID_TRANSACTION")
+            raise NodeServiceError(400, "INVALID_TRANSACTION", str(exc)) from exc
+        return transactions
 
     def create_local_block(self, tx_inputs: List[dict]) -> dict:
         with self._lock:
-            transactions: List[Transaction] = []
-            try:
-                for item in tx_inputs:
-                    transactions.append(
-                        Transaction(
-                            event_type=item["event_type"],
-                            shipment_number=item["shipment_number"],
-                            from_user_id=item.get("from_user_id"),
-                            to_user_id=item.get("to_user_id"),
-                            document_hash=item.get("document_hash"),
-                        )
-                    )
-            except (KeyError, TypeError, ValueError) as exc:
-                self.record_event("error", "BLOCK_CREATE_ERROR", str(exc), error_code="INVALID_TRANSACTION")
-                raise NodeServiceError(400, "INVALID_TRANSACTION", str(exc)) from exc
-
+            transactions = self._build_transactions(tx_inputs)
             block = self.blockchain.add_block(transactions)
             self.record_event(
                 "info",
@@ -231,8 +402,499 @@ class NodeService:
             )
             return block.to_dict()
 
+    async def submit_transactions(self, tx_inputs: List[dict], broadcast: bool = True) -> dict:
+        if not self.settings.consensus_enabled:
+            block = self.create_local_block(tx_inputs)
+            delivery = await self.broadcast_block(block["index"]) if broadcast else []
+            return {"block": block, "broadcast_results": delivery}
+
+        if self.settings.role == "follower":
+            return await self._forward_transactions_to_leader(tx_inputs)
+
+        return await self._propose_and_commit_block(tx_inputs)
+
+    async def _forward_transactions_to_leader(self, tx_inputs: List[dict]) -> dict:
+        leader = self.settings.leader_url
+        if not leader:
+            msg = "Адрес лидера не задан. Создание блоков невозможно."
+            self.record_event("error", "LEADER_NOT_CONFIGURED", msg, error_code="LEADER_NOT_CONFIGURED")
+            raise NodeServiceError(503, "LEADER_NOT_CONFIGURED", msg)
+
+        # Проверяем корректность транзакций до пересылки
+        self._build_transactions(tx_inputs)
+
+        self.record_event(
+            "info",
+            "FORWARD_TO_LEADER",
+            f"Пересылка {len(tx_inputs)} записи(ей) лидеру {leader}.",
+        )
+
+        try:
+            async with self._client(timeout=self.settings.consensus_timeout * 2.5) as client:
+                resp = await client.post(
+                    f"{leader}/api/v1/blocks",
+                    json={"transactions": tx_inputs, "broadcast": True},
+                )
+        except httpx.TimeoutException as exc:
+            msg = f"Тайм-аут при обращении к лидеру {leader}. Создание новых подтверждённых блоков приостановлено."
+            self.record_event("error", "LEADER_TIMEOUT", msg, error_code="LEADER_UNAVAILABLE")
+            raise NodeServiceError(503, "LEADER_UNAVAILABLE", msg) from exc
+        except httpx.HTTPError as exc:
+            msg = f"Лидер {leader} недоступен ({exc}). Создание новых подтверждённых блоков приостановлено."
+            self.record_event("error", "LEADER_UNAVAILABLE", msg, error_code="LEADER_UNAVAILABLE")
+            raise NodeServiceError(503, "LEADER_UNAVAILABLE", msg) from exc
+
+        payload = resp.json() if resp.content else {}
+        if resp.status_code not in (200, 201):
+            detail = payload.get("detail", payload)
+            err_code = detail.get("error_code", "LEADER_REJECTED") if isinstance(detail, dict) else "LEADER_REJECTED"
+            err_msg = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
+            err_details = detail.get("details") if isinstance(detail, dict) else None
+            self.record_event("error", "LEADER_REQUEST_FAILED", err_msg, error_code=err_code)
+            raise NodeServiceError(resp.status_code, err_code, err_msg, details=err_details)
+
+        payload["forwarded_by"] = self.settings.address
+        payload["forwarded_to"] = leader
+        return payload
+
+    async def _propose_and_commit_block(self, tx_inputs: List[dict]) -> dict:
+        """Двухфазное согласование на лидере: PROPOSE -> кворум -> COMMIT."""
+        async with self._proposal_lock:
+            # 1. Формируем кандидата БЕЗ записи в подтверждённую цепочку
+            with self._lock:
+                transactions = self._build_transactions(tx_inputs)
+                last = self.blockchain.get_last_block()
+                candidate = Block(
+                    index=len(self.blockchain),
+                    transactions=transactions,
+                    prev_hash=last.hash,
+                )
+                proposal_id = f"prop-{candidate.index}-{candidate.hash[:8]}"
+                now = _utc_now()
+                proposal_record = {
+                    "proposal_id": proposal_id,
+                    "index": candidate.index,
+                    "block_hash": candidate.hash,
+                    "block": candidate.to_dict(),
+                    "phase": "proposing",
+                    "quorum_required": self.settings.quorum_size,
+                    "approvals": [self.settings.address],
+                    "rejections": [],
+                    "unreachable": [],
+                    "started_at": now,
+                    "updated_at": now,
+                }
+                self.consensus_state["active_proposal"] = proposal_record
+                self._save_consensus_state()
+                targets = list(self.peers)
+
+            self.record_event(
+                "info",
+                "PROPOSAL_STARTED",
+                f"Лидер предложил Блок #{candidate.index} ({proposal_id}). Опрос {len(targets)} участника(ов)...",
+            )
+
+            # 2. Фаза PROPOSE: отправляем кандидата всем участникам
+            propose_body = {
+                "proposal_id": proposal_id,
+                "proposer_id": self.settings.node_id,
+                "proposer_url": self.settings.address,
+                "block": candidate.to_dict(),
+            }
+
+            async def ask_vote(peer: str) -> dict:
+                try:
+                    async with self._client() as client:
+                        resp = await client.post(f"{peer}/api/v1/consensus/propose", json=propose_body)
+                    payload = resp.json() if resp.content else {}
+                    if resp.status_code in (200, 201) and payload.get("vote") == "approve":
+                        return {
+                            "peer_url": peer,
+                            "vote": "approve",
+                            "message": payload.get("message", "Подтверждён."),
+                            "error_code": None,
+                        }
+                    detail = payload.get("detail", payload)
+                    err_code = detail.get("error_code", "PROPOSAL_REJECTED") if isinstance(detail, dict) else "PROPOSAL_REJECTED"
+                    err_msg = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
+                    return {
+                        "peer_url": peer,
+                        "vote": "reject",
+                        "message": err_msg,
+                        "error_code": err_code,
+                    }
+                except httpx.TimeoutException:
+                    return {
+                        "peer_url": peer,
+                        "vote": "unreachable",
+                        "message": f"Тайм-аут ответа от {peer} ({self.settings.consensus_timeout}с).",
+                        "error_code": "PEER_TIMEOUT",
+                    }
+                except httpx.HTTPError as exc:
+                    return {
+                        "peer_url": peer,
+                        "vote": "unreachable",
+                        "message": f"Узел {peer} недоступен: {exc}",
+                        "error_code": "PEER_UNREACHABLE",
+                    }
+
+            vote_results = list(await asyncio.gather(*(ask_vote(p) for p in targets)))
+
+            approvals = [self.settings.address]
+            rejections: List[dict] = []
+            unreachable: List[dict] = []
+            for vr in vote_results:
+                if vr["vote"] == "approve":
+                    approvals.append(vr["peer_url"])
+                elif vr["vote"] == "reject":
+                    rejections.append(vr)
+                else:
+                    unreachable.append(vr)
+
+            # 3. Проверка кворума
+            if len(approvals) < self.settings.quorum_size:
+                with self._lock:
+                    proposal_record["phase"] = "aborted"
+                    proposal_record["approvals"] = approvals
+                    proposal_record["rejections"] = rejections
+                    proposal_record["unreachable"] = unreachable
+                    proposal_record["updated_at"] = _utc_now()
+                    self.consensus_state.setdefault("history", []).append(proposal_record)
+                    self.consensus_state["active_proposal"] = None
+                    self._save_consensus_state()
+
+                reason_parts = [f"подтверждений {len(approvals)} из {self.settings.quorum_size}"]
+                if rejections:
+                    reason_parts.append(f"отклонений: {len(rejections)}")
+                if unreachable:
+                    reason_parts.append(f"недоступно: {len(unreachable)}")
+                msg = (
+                    f"Кворум не достигнут для Блока #{candidate.index} ({', '.join(reason_parts)}). "
+                    f"Блок НЕ добавлен в подтверждённую цепочку."
+                )
+                details = {
+                    "proposal_id": proposal_id,
+                    "approvals": approvals,
+                    "rejections": rejections,
+                    "unreachable": unreachable,
+                }
+                self.record_event("error", "CONSENSUS_QUORUM_FAILED", msg, error_code="QUORUM_NOT_REACHED", details=details)
+                status_code = 409 if rejections and not unreachable else 503
+                raise NodeServiceError(status_code, "QUORUM_NOT_REACHED", msg, details=details)
+
+            # 4. Чекпоинт "committing" и локальная фиксация на лидере
+            with self._lock:
+                proposal_record["phase"] = "committing"
+                proposal_record["approvals"] = approvals
+                proposal_record["rejections"] = rejections
+                proposal_record["unreachable"] = unreachable
+                proposal_record["updated_at"] = _utc_now()
+                self._save_consensus_state()
+
+                ok, msg, err_code = self.blockchain.receive_block(candidate)
+                if not ok:
+                    proposal_record["phase"] = "aborted"
+                    self.consensus_state.setdefault("history", []).append(proposal_record)
+                    self.consensus_state["active_proposal"] = None
+                    self._save_consensus_state()
+                    raise NodeServiceError(409, err_code or "COMMIT_FAILED", msg)
+
+                self.consensus_state.setdefault("voted_blocks", {})[str(candidate.index)] = {
+                    "block_hash": candidate.hash,
+                    "proposal_id": proposal_id,
+                    "proposer_url": self.settings.address,
+                    "status": "committed",
+                    "block": candidate.to_dict(),
+                    "updated_at": _utc_now(),
+                }
+                proposal_record["phase"] = "committed"
+                proposal_record["updated_at"] = _utc_now()
+                self.consensus_state.setdefault("history", []).append(proposal_record)
+                self.consensus_state["active_proposal"] = None
+                self._save_consensus_state()
+
+            self.record_event(
+                "info",
+                "BLOCK_COMMITTED",
+                f"Кворум достигнут ({len(approvals)}/{1 + len(targets)}). Блок #{candidate.index} зафиксирован лидером.",
+            )
+
+            # 5. Фаза COMMIT: уведомляем всех участников
+            commit_body = {
+                "proposal_id": proposal_id,
+                "proposer_id": self.settings.node_id,
+                "proposer_url": self.settings.address,
+                "block": candidate.to_dict(),
+                "approvals": approvals,
+            }
+
+            async def send_commit(peer: str) -> dict:
+                try:
+                    async with self._client() as client:
+                        resp = await client.post(f"{peer}/api/v1/consensus/commit", json=commit_body)
+                    payload = resp.json() if resp.content else {}
+                    if resp.status_code in (200, 201):
+                        return {
+                            "peer_url": peer,
+                            "status": "committed",
+                            "http_status": resp.status_code,
+                            "message": payload.get("message", "Блок зафиксирован."),
+                            "error_code": None,
+                        }
+                    detail = payload.get("detail", payload)
+                    err_code = detail.get("error_code", "COMMIT_REJECTED") if isinstance(detail, dict) else "COMMIT_REJECTED"
+                    err_msg = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
+                    return {
+                        "peer_url": peer,
+                        "status": "rejected",
+                        "http_status": resp.status_code,
+                        "message": err_msg,
+                        "error_code": err_code,
+                    }
+                except httpx.TimeoutException:
+                    self.record_event(
+                        "warning",
+                        "COMMIT_TIMEOUT",
+                        f"Тайм-аут доставки COMMIT Блока #{candidate.index} на {peer} (синхронизируется при восстановлении).",
+                        error_code="PEER_TIMEOUT",
+                    )
+                    return {
+                        "peer_url": peer,
+                        "status": "unreachable",
+                        "http_status": None,
+                        "message": "Тайм-аут при доставке commit.",
+                        "error_code": "PEER_TIMEOUT",
+                    }
+                except httpx.HTTPError as exc:
+                    self.record_event(
+                        "warning",
+                        "COMMIT_UNREACHABLE",
+                        f"Узел {peer} недоступен для COMMIT Блока #{candidate.index} (синхронизируется при восстановлении).",
+                        error_code="PEER_UNREACHABLE",
+                    )
+                    return {
+                        "peer_url": peer,
+                        "status": "unreachable",
+                        "http_status": None,
+                        "message": f"Узел недоступен: {exc}",
+                        "error_code": "PEER_UNREACHABLE",
+                    }
+
+            commit_results = list(await asyncio.gather(*(send_commit(p) for p in targets)))
+
+            return {
+                "block": candidate.to_dict(),
+                "broadcast_results": commit_results,
+                "consensus": {
+                    "proposal_id": proposal_id,
+                    "status": "committed",
+                    "quorum_required": self.settings.quorum_size,
+                    "approvals_count": len(approvals),
+                    "approvals": approvals,
+                    "rejections": rejections,
+                    "unreachable": unreachable,
+                    "commit_results": commit_results,
+                },
+            }
+
+    # --- Обработчики PROPOSE и COMMIT на участниках согласования ---
+
+    def handle_proposal(
+        self,
+        proposal_id: str,
+        proposer_id: str,
+        proposer_url: str,
+        block_data: dict,
+    ) -> dict:
+        normalized_proposer = normalize_url(proposer_url)
+        with self._lock:
+            if self.settings.consensus_enabled and self.settings.leader_url:
+                if normalized_proposer != self.settings.leader_url:
+                    msg = (
+                        f"Предложение отклонено: предлагать блоки может только лидер "
+                        f"({self.settings.leader_url}), получен запрос от {normalized_proposer}."
+                    )
+                    self.record_event("error", "PROPOSAL_REJECTED", msg, error_code="UNAUTHORIZED_PROPOSER")
+                    raise NodeServiceError(403, "UNAUTHORIZED_PROPOSER", msg)
+
+            try:
+                block = Block.from_dict(block_data)
+            except (KeyError, TypeError, ValueError) as exc:
+                msg = f"Некорректный формат предложенного блока: {exc}"
+                self.record_event("error", "PROPOSAL_REJECTED", msg, error_code="INVALID_BLOCK_FORMAT")
+                raise NodeServiceError(400, "INVALID_BLOCK_FORMAT", msg) from exc
+
+            voted = self.consensus_state.setdefault("voted_blocks", {})
+            key = str(block.index)
+            existing = voted.get(key)
+
+            # Запрет подтверждения двух разных блоков на одну позицию (включая после перезапуска)
+            if existing is not None:
+                if existing.get("block_hash") != block.hash:
+                    msg = (
+                        f"Конфликт на позиции #{block.index}: нода уже подтвердила блок "
+                        f"{existing.get('block_hash', '')[:12]}... ({existing.get('status')}). "
+                        f"Отклонён конфликтующий блок {block.hash[:12]}...."
+                    )
+                    self.record_event("error", "CONFLICTING_PROPOSAL", msg, error_code="CONFLICTING_BLOCK_FOR_INDEX")
+                    raise NodeServiceError(409, "CONFLICTING_BLOCK_FOR_INDEX", msg)
+                return {
+                    "vote": "approve",
+                    "node_id": self.settings.node_id,
+                    "node_url": self.settings.address,
+                    "proposal_id": proposal_id,
+                    "block_index": block.index,
+                    "block_hash": block.hash,
+                    "status": existing.get("status", "prepared"),
+                    "message": f"Блок #{block.index} уже был подтверждён ранее.",
+                }
+
+            ok, msg, err_code = self.blockchain.validate_incoming_block(block)
+            if not ok:
+                self.record_event("error", "PROPOSAL_REJECTED", msg, error_code=err_code)
+                status = 409 if err_code in {"DUPLICATE_BLOCK", "INVALID_BLOCK_INDEX", "PREV_HASH_MISMATCH"} else 400
+                raise NodeServiceError(status, err_code or "INVALID_BLOCK", msg)
+
+            # Сохраняем голос отдельно от подтверждённой цепочки!
+            voted[key] = {
+                "block_hash": block.hash,
+                "proposal_id": proposal_id,
+                "proposer_id": proposer_id,
+                "proposer_url": normalized_proposer,
+                "status": "prepared",
+                "block": block.to_dict(),
+                "updated_at": _utc_now(),
+            }
+            self._save_consensus_state()
+            self.record_event(
+                "info",
+                "PROPOSAL_APPROVED",
+                f"Подтверждён кандидат Блок #{block.index} ({proposal_id}). Ожидается commit.",
+            )
+            return {
+                "vote": "approve",
+                "node_id": self.settings.node_id,
+                "node_url": self.settings.address,
+                "proposal_id": proposal_id,
+                "block_index": block.index,
+                "block_hash": block.hash,
+                "status": "prepared",
+                "message": f"Блок #{block.index} валиден и подтверждён (prepared).",
+            }
+
+    def handle_commit(
+        self,
+        proposal_id: str,
+        proposer_id: str,
+        proposer_url: str,
+        block_data: dict,
+        approvals: List[str],
+    ) -> dict:
+        normalized_proposer = normalize_url(proposer_url)
+        with self._lock:
+            if self.settings.consensus_enabled and self.settings.leader_url:
+                if normalized_proposer != self.settings.leader_url:
+                    msg = f"COMMIT отклонён: источник {normalized_proposer} не является лидером ({self.settings.leader_url})."
+                    self.record_event("error", "COMMIT_REJECTED", msg, error_code="UNAUTHORIZED_PROPOSER")
+                    raise NodeServiceError(403, "UNAUTHORIZED_PROPOSER", msg)
+
+            unique_approvals = list(dict.fromkeys(normalize_url(a) for a in approvals if a))
+            if len(unique_approvals) < self.settings.quorum_size:
+                msg = (
+                    f"COMMIT отклонён: недостаточно подтверждений для кворума "
+                    f"({len(unique_approvals)} < {self.settings.quorum_size})."
+                )
+                self.record_event("error", "COMMIT_REJECTED", msg, error_code="INSUFFICIENT_QUORUM")
+                raise NodeServiceError(400, "INSUFFICIENT_QUORUM", msg)
+
+            try:
+                block = Block.from_dict(block_data)
+            except (KeyError, TypeError, ValueError) as exc:
+                msg = f"Некорректный формат блока в COMMIT: {exc}"
+                self.record_event("error", "COMMIT_REJECTED", msg, error_code="INVALID_BLOCK_FORMAT")
+                raise NodeServiceError(400, "INVALID_BLOCK_FORMAT", msg) from exc
+
+            voted = self.consensus_state.setdefault("voted_blocks", {})
+            key = str(block.index)
+            existing = voted.get(key)
+
+            # Идемпотентный commit, если блок уже зафиксирован
+            if block.index < len(self.blockchain) and self.blockchain.get_block(block.index).hash == block.hash:
+                voted[key] = {
+                    "block_hash": block.hash,
+                    "proposal_id": proposal_id,
+                    "proposer_id": proposer_id,
+                    "proposer_url": normalized_proposer,
+                    "status": "committed",
+                    "block": block.to_dict(),
+                    "updated_at": _utc_now(),
+                }
+                self._save_consensus_state()
+                return {
+                    "status": "committed",
+                    "block_index": block.index,
+                    "block_hash": block.hash,
+                    "message": f"Блок #{block.index} уже зафиксирован в цепочке.",
+                }
+
+            if existing is not None and existing.get("block_hash") != block.hash:
+                msg = (
+                    f"COMMIT отклонён: блок {block.hash[:12]}... конфликтует с ранее "
+                    f"подтверждённым блоком {existing.get('block_hash', '')[:12]}... на позиции #{block.index}."
+                )
+                self.record_event("error", "COMMIT_CONFLICT", msg, error_code="CONFLICTING_BLOCK_FOR_INDEX")
+                raise NodeServiceError(409, "CONFLICTING_BLOCK_FOR_INDEX", msg)
+
+            ok, msg, err_code = self.blockchain.receive_block(block)
+            if not ok:
+                self.record_event("error", "COMMIT_REJECTED", msg, error_code=err_code)
+                status = 409 if err_code in {"DUPLICATE_BLOCK", "INVALID_BLOCK_INDEX", "PREV_HASH_MISMATCH"} else 400
+                raise NodeServiceError(status, err_code or "INVALID_BLOCK", msg)
+
+            voted[key] = {
+                "block_hash": block.hash,
+                "proposal_id": proposal_id,
+                "proposer_id": proposer_id,
+                "proposer_url": normalized_proposer,
+                "status": "committed",
+                "block": block.to_dict(),
+                "updated_at": _utc_now(),
+            }
+            self.consensus_state.setdefault("history", []).append(
+                {
+                    "proposal_id": proposal_id,
+                    "index": block.index,
+                    "block_hash": block.hash,
+                    "phase": "committed",
+                    "approvals": unique_approvals,
+                    "updated_at": _utc_now(),
+                }
+            )
+            self._save_consensus_state()
+            self.record_event(
+                "info",
+                "BLOCK_COMMITTED",
+                f"Блок #{block.index} окончательно принят по кворуму ({len(unique_approvals)} подтверждений).",
+            )
+            return {
+                "status": "committed",
+                "block_index": block.index,
+                "block_hash": block.hash,
+                "message": f"Блок #{block.index} окончательно зафиксирован в цепочке.",
+            }
+
+    # --- Приём внешнего блока (Спринт 4/5) ---
+
     def receive_external_block(self, block_data: dict) -> dict:
         with self._lock:
+            if self.settings.consensus_enabled:
+                msg = (
+                    "Прямое добавление блока без согласования отключено. "
+                    "Используйте двухфазный протокол (/api/v1/consensus/propose и /commit)."
+                )
+                self.record_event("error", "DIRECT_RECEIVE_BLOCKED", msg, error_code="CONSENSUS_REQUIRED")
+                raise NodeServiceError(403, "CONSENSUS_REQUIRED", msg)
+
             try:
                 block = Block.from_dict(block_data)
             except (KeyError, TypeError, ValueError) as exc:
@@ -250,7 +912,7 @@ class NodeService:
             self.record_event("info", "BLOCK_ACCEPTED", msg)
             return {"status": "accepted", "message": msg, "block": block.to_dict()}
 
-    # --- Работа с пирами и определение отставания ---
+    # --- Работа с пирами и статусом синхронизации ---
 
     async def register_peer(
         self,
@@ -336,7 +998,6 @@ class NodeService:
         return data
 
     async def get_peers_status(self) -> dict:
-        """Опрашивает все известные ноды и определяет, отстаёт ли локальная цепочка."""
         with self._lock:
             peers_snapshot = list(self.peers)
             local_len = len(self.blockchain)
@@ -361,7 +1022,7 @@ class NodeService:
                 if not compatible:
                     sync_state = "incompatible"
                 elif diff > 0:
-                    sync_state = "behind"  # локальная нода отстаёт от этого пира
+                    sync_state = "behind"
                 elif diff < 0:
                     sync_state = "ahead"
                 else:
@@ -370,6 +1031,7 @@ class NodeService:
                     "peer_url": url,
                     "reachable": True,
                     "node_id": info.get("node_id"),
+                    "role": info.get("role", "leader"),
                     "chain_length": peer_len,
                     "last_block_index": info.get("last_block_index"),
                     "last_block_hash": info.get("last_block_hash"),
@@ -384,6 +1046,7 @@ class NodeService:
                 return {
                     "peer_url": url,
                     "reachable": False,
+                    "role": "leader" if url == self.settings.leader_url else "follower",
                     "status": "offline",
                     "lag": 0,
                     "error": str(exc),
@@ -393,13 +1056,14 @@ class NodeService:
         max_lag = max((r.get("lag", 0) for r in results if r.get("reachable")), default=0)
         return {
             "node_id": self.settings.node_id,
+            "role": self.settings.role,
             "local_chain_length": local_len,
             "is_behind": max_lag > 0,
             "max_lag": max_lag,
             "peers": results,
         }
 
-    # --- Синхронизация (догоняющее восстановление нескольких блоков) ---
+    # --- Синхронизация (догоняющее восстановление подтверждённой цепочки) ---
 
     async def sync_with_peer(self, peer_url: str) -> dict:
         normalized = normalize_url(peer_url)
@@ -443,7 +1107,7 @@ class NodeService:
         self.record_event(
             "info",
             "SYNC_LAG_DETECTED",
-            f"Обнаружено отставание от {normalized} на {lag} блок(ов). Запрашиваю блоки начиная с #{local_len}.",
+            f"Обнаружено отставание от {normalized} на {lag} блок(ов). Запрашиваю подтверждённые блоки с #{local_len}.",
         )
 
         try:
@@ -464,7 +1128,7 @@ class NodeService:
             }
 
         if resp.status_code != 200:
-            msg = f"Нода {normalized} вернула HTTP {resp.status_code} при запросе недостающих блоков."
+            msg = f"Нода {normalized} вернула HTTP {resp.status_code} при запросе блоков."
             self.record_event("error", "SYNC_BAD_RESPONSE", msg, error_code="PEER_BAD_RESPONSE")
             return {
                 "peer_url": normalized,
@@ -500,7 +1164,6 @@ class NodeService:
             }
 
         with self._lock:
-            # Перепроверяем локальную высоту на случай параллельного Push-блока
             current_len = len(self.blockchain)
             filtered_blocks = [b for b in parsed_blocks if b.index >= current_len]
             if not filtered_blocks:
@@ -528,11 +1191,24 @@ class NodeService:
                     "message": msg,
                 }
 
+            if self.settings.consensus_enabled:
+                voted = self.consensus_state.setdefault("voted_blocks", {})
+                for blk in filtered_blocks:
+                    voted[str(blk.index)] = {
+                        "block_hash": blk.hash,
+                        "proposal_id": f"sync-{blk.index}-{blk.hash[:8]}",
+                        "proposer_url": self.settings.leader_url or normalized,
+                        "status": "committed",
+                        "block": blk.to_dict(),
+                        "updated_at": _utc_now(),
+                    }
+                self._save_consensus_state()
+
             new_len = len(self.blockchain)
             self.record_event(
                 "info",
                 "SYNC_COMPLETED",
-                f"Получено и добавлено {len(filtered_blocks)} блок(ов) от {normalized}. Текущая высота: {new_len}.",
+                f"Синхронизировано {len(filtered_blocks)} подтверждённых блок(ов) от {normalized}. Высота: {new_len}.",
             )
             return {
                 "peer_url": normalized,
@@ -544,11 +1220,17 @@ class NodeService:
             }
 
     async def sync_with_network(self, target_peer: Optional[str] = None) -> dict:
-        """Синхронизирует локальную цепочку с конкретным пиром или со всей сетью."""
-        targets = [normalize_url(target_peer)] if target_peer else list(self.peers)
+        if target_peer:
+            targets = [normalize_url(target_peer)]
+        else:
+            # В режиме согласования сначала опрашиваем лидера (источник подтверждённой истории), затем остальных пиров
+            targets = list(self.peers)
+            if self.settings.leader_url and self.settings.leader_url in targets:
+                targets.remove(self.settings.leader_url)
+                targets.insert(0, self.settings.leader_url)
+
         results: List[dict] = []
         total_added = 0
-
         for peer in targets:
             res = await self.sync_with_peer(peer)
             results.append(res)
@@ -573,7 +1255,7 @@ class NodeService:
             "results": results,
         }
 
-    # --- Push и точечный Pull (совместимость со Спринтом 4) ---
+    # --- Legacy Push и точечный Pull (Спринт 4) ---
 
     async def broadcast_block(self, block_index: int, target_peer: Optional[str] = None) -> List[dict]:
         block_dict = self.get_block(block_index)
@@ -654,4 +1336,10 @@ class NodeService:
             )
 
         remote_block = resp.json()
-        return self.receive_external_block(remote_block)
+        with self._lock:
+            block = Block.from_dict(remote_block)
+            ok, msg, err_code = self.blockchain.receive_block(block)
+            if not ok:
+                status = 409 if err_code in {"DUPLICATE_BLOCK", "INVALID_BLOCK_INDEX", "PREV_HASH_MISMATCH"} else 400
+                raise NodeServiceError(status, err_code or "INVALID_BLOCK", msg)
+            return {"status": "accepted", "message": msg, "block": block.to_dict()}

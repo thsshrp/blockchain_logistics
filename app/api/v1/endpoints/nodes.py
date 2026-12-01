@@ -4,6 +4,8 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from app.schemas.node import (
     BlockSchema,
     BroadcastRequest,
+    ConsensusCommitRequest,
+    ConsensusProposeRequest,
     CreateBlockRequest,
     FetchBlockRequest,
     NodeEventSchema,
@@ -22,10 +24,10 @@ def _service(request: Request) -> NodeService:
 
 
 def _raise_http(exc: NodeServiceError) -> None:
-    raise HTTPException(
-        status_code=exc.status_code,
-        detail={"error_code": exc.error_code, "message": exc.message},
-    )
+    detail = {"error_code": exc.error_code, "message": exc.message}
+    if exc.details is not None:
+        detail["details"] = exc.details
+    raise HTTPException(status_code=exc.status_code, detail=detail)
 
 
 # --- Информация о ноде, события/ошибки и валидация ---
@@ -38,7 +40,7 @@ async def get_node_info(request: Request):
 @router.get("/node/events", response_model=List[NodeEventSchema], tags=["Node"])
 async def get_node_events(
     request: Request,
-    limit: int = Query(default=50, ge=1, le=100),
+    limit: int = Query(default=50, ge=1, le=120),
     level: Optional[str] = Query(default=None),
 ):
     return _service(request).get_events(limit=limit, level=level)
@@ -54,6 +56,40 @@ async def clear_node_events(request: Request):
 async def validate_chain(request: Request):
     ok, msg, length = _service(request).validate_chain()
     return {"is_valid": ok, "message": msg, "chain_length": length}
+
+
+# --- Согласование блоков (Лидер + Кворум) ---
+
+@router.get("/consensus/state", tags=["Consensus"])
+async def get_consensus_state(request: Request):
+    return _service(request).get_consensus_state()
+
+
+@router.post("/consensus/propose", tags=["Consensus"])
+async def propose_block(body: ConsensusProposeRequest, request: Request):
+    try:
+        return _service(request).handle_proposal(
+            proposal_id=body.proposal_id,
+            proposer_id=body.proposer_id,
+            proposer_url=body.proposer_url,
+            block_data=body.block.model_dump(),
+        )
+    except NodeServiceError as exc:
+        _raise_http(exc)
+
+
+@router.post("/consensus/commit", tags=["Consensus"])
+async def commit_block(body: ConsensusCommitRequest, request: Request):
+    try:
+        return _service(request).handle_commit(
+            proposal_id=body.proposal_id,
+            proposer_id=body.proposer_id,
+            proposer_url=body.proposer_url,
+            block_data=body.block.model_dump(),
+            approvals=body.approvals,
+        )
+    except NodeServiceError as exc:
+        _raise_http(exc)
 
 
 # --- Работа с пирами и статусом синхронизации ---
@@ -128,17 +164,13 @@ async def get_block_by_index(index: int, request: Request):
 
 @router.post("/blocks", status_code=status.HTTP_201_CREATED, tags=["Blocks"])
 async def create_block(body: CreateBlockRequest, request: Request):
-    svc = _service(request)
     try:
-        block = svc.create_local_block([tx.model_dump() for tx in body.transactions])
+        return await _service(request).submit_transactions(
+            [tx.model_dump() for tx in body.transactions],
+            broadcast=body.broadcast,
+        )
     except NodeServiceError as exc:
         _raise_http(exc)
-
-    delivery = []
-    if body.broadcast:
-        delivery = await svc.broadcast_block(block["index"])
-
-    return {"block": block, "broadcast_results": delivery}
 
 
 @router.post("/blocks/receive", status_code=status.HTTP_201_CREATED, tags=["Blocks"])
